@@ -54,7 +54,7 @@ ai-hands screenshot -o delayed.png --delay 2000              # Delay 2s first
 ### click — Mouse click at coordinates
 
 ```bash
-ai-hands click <x> <y> [--button left|right|middle] [--double] [--window <title>]
+ai-hands click <x> <y> [--button left|right|middle] [--double] [--modifiers ctrl,shift,alt,win] [--window <title>]
 ```
 
 | Argument | Required | Default | Description |
@@ -63,20 +63,26 @@ ai-hands click <x> <y> [--button left|right|middle] [--double] [--window <title>
 | `<y>` | YES | — | Y coordinate (integer) |
 | `--button` | no | `left` | Mouse button: `left`, `right`, `middle` |
 | `--double` | no | false | Double-click (flag, no value) |
+| `--modifiers` | no | — | Keys held down for the whole click: `ctrl`, `shift`, `alt`, `win`. Combine with `,` or `+` (e.g. `ctrl,shift` or `ctrl+shift`) |
 | `--window` | no | — | Window title — makes x,y relative to window top-left |
 
 **Coordinate system:**
 - Without `--window`: x,y are absolute screen coordinates
 - With `--window`: x,y are relative to the window's top-left corner; the tool auto-converts to screen coords
 
-**Output:** `{"ok":true, "x":N, "y":N, "button":"left", "double":false}`
+**Output:** `{"ok":true, "x":N, "y":N, "button":"left", "double":false, "modifiers":[]}`
 
 ```bash
 ai-hands click 500 300                          # Absolute screen click
 ai-hands click 100 50 --window "Notepad"        # Window-relative click
 ai-hands click 500 300 --button right            # Right click
 ai-hands click 500 300 --double                  # Double click
+ai-hands click 500 300 --modifiers shift         # Shift+Click (range select)
+ai-hands click 500 300 --modifiers ctrl          # Ctrl+Click (toggle select)
+ai-hands click 500 300 --modifiers ctrl+shift    # Ctrl+Shift+Click
 ```
+
+**Modifier clicks:** use `click --modifiers`, not `key` followed by `click` — `key ctrl` presses and releases the key before the click is sent, so the click arrives unmodified.
 
 ---
 

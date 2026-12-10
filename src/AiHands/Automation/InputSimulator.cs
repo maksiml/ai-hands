@@ -75,6 +75,12 @@ public static class InputSimulator
     private const uint MOUSEEVENTF_HWHEEL = 0x1000;
     private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
 
+    private const ushort VK_SHIFT = 0x10;
+    private const ushort VK_CONTROL = 0x11;
+    private const ushort VK_MENU = 0x12;
+    private const ushort VK_LWIN = 0x5B;
+
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
     private const uint KEYEVENTF_SCANCODE = 0x0008;
@@ -86,8 +92,12 @@ public static class InputSimulator
     /// <summary>
     /// Performs a mouse click at the specified screen coordinates.
     /// </summary>
-    public static void Click(int x, int y, MouseButton button = MouseButton.Left, bool doubleClick = false)
+    /// <param name="modifiers">Modifier key names (ctrl, shift, alt, win) held down for the whole click.</param>
+    public static void Click(int x, int y, MouseButton button = MouseButton.Left, bool doubleClick = false,
+        IReadOnlyList<string>? modifiers = null)
     {
+        var modifierVks = (modifiers ?? []).Select(MapModifierName).Distinct().ToArray();
+
         SetCursorPos(x, y);
         Thread.Sleep(10); // Small delay for cursor to settle
 
@@ -99,16 +109,37 @@ public static class InputSimulator
             _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
         };
 
-        SendMouseEvent(downFlag);
-        SendMouseEvent(upFlag);
+        // Modifier key-downs, the click, and modifier key-ups go into the input stream as one
+        // SendInput batch, so nothing can interleave and the target sees the modifiers as held
+        // when it handles the mouse-down message.
+        var modifiersDown = modifierVks.Select(vk => KeyInput(vk, false));
+        var modifiersUp = modifierVks.Reverse().Select(vk => KeyInput(vk, true));
+        INPUT[] click = [MouseInput(downFlag), MouseInput(upFlag)];
 
-        if (doubleClick)
+        if (!doubleClick)
+        {
+            SendBatch([.. modifiersDown, .. click, .. modifiersUp]);
+            return;
+        }
+
+        // Double click: modifiers stay held across both clicks.
+        SendBatch([.. modifiersDown, .. click]);
+        try
         {
             Thread.Sleep(30);
-            SendMouseEvent(downFlag);
-            SendMouseEvent(upFlag);
+            SendBatch(click);
+        }
+        finally
+        {
+            if (modifierVks.Length > 0)
+                SendBatch([.. modifiersUp]);
         }
     }
+
+    /// <summary>
+    /// Returns true if the name is a modifier key accepted by <see cref="Click"/>.
+    /// </summary>
+    public static bool IsModifierName(string name) => TryMapModifierName(name, out _);
 
     /// <summary>
     /// Types a string of text using Unicode key events.
@@ -198,37 +229,57 @@ public static class InputSimulator
         SendInput(1, [input], Marshal.SizeOf<INPUT>());
     }
 
-    private static void SendMouseEvent(uint flags)
+    private static INPUT MouseInput(uint flags) => new()
     {
-        var input = new INPUT
+        Type = INPUT_MOUSE,
+        U = new INPUTUNION
         {
-            Type = INPUT_MOUSE,
-            U = new INPUTUNION
+            mi = new MOUSEINPUT { dwFlags = flags }
+        }
+    };
+
+    private static INPUT KeyInput(ushort vk, bool keyUp) => new()
+    {
+        Type = INPUT_KEYBOARD,
+        U = new INPUTUNION
+        {
+            ki = new KEYBDINPUT
             {
-                mi = new MOUSEINPUT { dwFlags = flags }
+                wVk = vk,
+                wScan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC),
+                dwFlags = (keyUp ? KEYEVENTF_KEYUP : 0) | (vk == VK_LWIN ? KEYEVENTF_EXTENDEDKEY : 0)
             }
-        };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        }
+    };
+
+    private static void SendBatch(INPUT[] inputs)
+    {
+        var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        if (sent != inputs.Length)
+            throw new InvalidOperationException(
+                $"SendInput injected {sent} of {inputs.Length} events (Win32 error {Marshal.GetLastWin32Error()}); input may be blocked by a higher-privilege window");
     }
 
-    private static void SendKeyEvent(ushort vk, bool keyUp)
+    private static void SendKeyEvent(ushort vk, bool keyUp) =>
+        SendInput(1, [KeyInput(vk, keyUp)], Marshal.SizeOf<INPUT>());
+
+    private static bool TryMapModifierName(string name, out ushort vk)
     {
-        var scan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC);
-        var input = new INPUT
+        vk = name.Trim().ToLowerInvariant() switch
         {
-            Type = INPUT_KEYBOARD,
-            U = new INPUTUNION
-            {
-                ki = new KEYBDINPUT
-                {
-                    wVk = vk,
-                    wScan = scan,
-                    dwFlags = keyUp ? KEYEVENTF_KEYUP : 0
-                }
-            }
+            "ctrl" or "control" => VK_CONTROL,
+            "shift" => VK_SHIFT,
+            "alt" or "menu" => VK_MENU,
+            "win" or "windows" or "lwin" => VK_LWIN,
+            _ => 0
         };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        return vk != 0;
     }
+
+    private static ushort MapModifierName(string name) =>
+        TryMapModifierName(name, out var vk)
+            ? vk
+            : throw new ArgumentException($"Unknown modifier: {name} (expected ctrl, shift, alt, or win)");
 
     private static ushort MapKeyName(string name) => name switch
     {
