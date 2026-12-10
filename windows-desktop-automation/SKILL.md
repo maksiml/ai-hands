@@ -89,7 +89,7 @@ ai-hands click 500 300 --modifiers ctrl+shift    # Ctrl+Shift+Click
 ### drag — Mouse drag between two points
 
 ```bash
-ai-hands drag <startX> <startY> <endX> <endY> [--button left|right|middle] [--modifiers ctrl,shift,alt,win] [--duration <ms>] [--window <title>]
+ai-hands drag <startX> <startY> <endX> <endY> [--button left|right|middle] [--modifiers ctrl,shift,alt,win] [--duration <ms>] [--waypoints "x,y,dwellMs;..."] [--send-key <keys>] [--send-key-after <ms>] [--window <title>]
 ```
 
 | Argument | Required | Default | Description |
@@ -98,25 +98,33 @@ ai-hands drag <startX> <startY> <endX> <endY> [--button left|right|middle] [--mo
 | `<endX> <endY>` | YES | — | Where the button is released (integers) |
 | `--button` | no | `left` | Mouse button: `left`, `right`, `middle` |
 | `--modifiers` | no | — | Keys held down for the whole drag: `ctrl`, `shift`, `alt`, `win`. Combine with `,` or `+` |
-| `--duration` | no | `300` | Milliseconds spent moving from start to end |
-| `--window` | no | — | Window title — makes all coordinates relative to window top-left |
+| `--duration` | no | `300` | Milliseconds spent moving from start to end (waypoint dwell time is added on top) |
+| `--waypoints` | no | — | Points to pass through on the way, each `x,y,dwellMs`, separated by `;`. The cursor pauses `dwellMs` at each with the button held. **Always quote the value** |
+| `--send-key` | no | — | Key or combo (same names as `key`) pressed once while the drag is in progress, e.g. `esc` to cancel |
+| `--send-key-after` | no | half of `--duration` | Milliseconds after the cursor starts moving at which `--send-key` is pressed (dwell time counts) |
+| `--window` | no | — | Window title — makes all coordinates (including waypoints) relative to window top-left |
 
 The cursor travels the path in small steps with the button held, so targets see a real drag (file drag-and-drop, marquee selection, column/splitter resizing, sliders).
 
-**Output:** `{"ok":true, "startX":N, "startY":N, "endX":N, "endY":N, "button":"left", "modifiers":[], "duration":300}`
+**Output:** `{"ok":true, "startX":N, "startY":N, "endX":N, "endY":N, "button":"left", "modifiers":[], "duration":300}` — plus `"waypoints":[{"x":N,"y":N,"dwellMs":N}]`, `"sendKey"` and `"sendKeyAfter"` when those options are used.
 
 ```bash
 ai-hands drag 193 208 193 180                    # Drag a file onto a folder (move)
 ai-hands drag 193 208 193 180 --modifiers ctrl   # Ctrl+drag (copy)
 ai-hands drag 1000 420 600 280                   # Marquee-select from empty space
 ai-hands drag 438 149 560 149                    # Resize a column by its header border
-ai-hands drag 193 208 193 180 --duration 1500    # Slow drag (e.g. spring-loaded folders)
+ai-hands drag 193 208 193 180 --modifiers alt    # Alt+drag (create shortcut)
+ai-hands drag 193 208 193 180 --duration 1500    # Slow drag
+ai-hands drag 193 264 400 500 --waypoints "193,180,1000" --duration 800   # Hover 1s over a folder on the way
+ai-hands drag 193 208 193 180 --duration 800 --send-key esc --send-key-after 400   # Cancel mid-drag with Escape
 ```
 
 **Tips:**
 - **Explorer: where you press decides what happens.** Pressing on a file's icon or name text drags the file. Pressing on the blank part of an unselected row (even a few pixels right of a short name) or on empty space starts a marquee selection instead. Pressing anywhere on an already-selected row drags the selection.
 - The drop is asynchronous — wait briefly (`sleep 1`) before checking the result.
-- Use `--duration 100` for quick drags; use `1000`+ when the target must react while hovering (spring-loaded folders, auto-scroll).
+- Use `--duration 100` for quick drags. When the target must react to a hover (spring-loaded folders, auto-scroll), add a `--waypoints` dwell at that spot rather than slowing the whole drag.
+- A drag that follows other input within the system double-click time (about 0.5 s) waits that time out before pressing the button. Otherwise `click` then `drag` on the same item would register as a double-click and open the item — or its Properties dialog when Alt is held.
+- `--send-key` is pressed while the `--modifiers` keys are held, so they combine: `--modifiers alt --send-key esc` sends Alt+Esc.
 - To see drag feedback (drag image, "Copy to…" tooltip, rubber band), run a long drag in the background and screenshot while it is in progress.
 
 ---

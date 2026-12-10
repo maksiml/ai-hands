@@ -8,6 +8,11 @@ namespace AiHands.Automation;
 public enum MouseButton { Left, Right, Middle }
 
 /// <summary>
+/// An intermediate point on a drag path, with a pause there while the button stays held.
+/// </summary>
+public readonly record struct DragWaypoint(int X, int Y, int DwellMs);
+
+/// <summary>
 /// Simulates mouse clicks, keyboard input, key presses, and scroll events via Win32 SendInput.
 /// </summary>
 public static class InputSimulator
@@ -26,6 +31,20 @@ public static class InputSimulator
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDoubleClickTime();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
 
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKey(uint uCode, uint uMapType);
@@ -142,14 +161,31 @@ public static class InputSimulator
     /// <summary>
     /// Drags the mouse from one screen position to another with a button held down.
     /// </summary>
-    /// <param name="durationMs">Time spent moving the cursor from start to end.</param>
+    /// <param name="durationMs">Time spent moving the cursor from start to end, excluding waypoint dwells.</param>
     /// <param name="modifiers">Modifier key names (ctrl, shift, alt, win) held down for the whole drag.</param>
+    /// <param name="waypoints">Points to pass through, in order, pausing at each with the button held.</param>
+    /// <param name="sendKey">Key combination (as for <see cref="KeyPress"/>) to press while the drag is in progress.</param>
+    /// <param name="sendKeyAfterMs">Time after the cursor starts moving at which <paramref name="sendKey"/> is pressed; defaults to half the duration.</param>
     public static void Drag(int startX, int startY, int endX, int endY, MouseButton button = MouseButton.Left,
-        int durationMs = 300, IReadOnlyList<string>? modifiers = null)
+        int durationMs = 300, IReadOnlyList<string>? modifiers = null,
+        IReadOnlyList<DragWaypoint>? waypoints = null, string? sendKey = null, int? sendKeyAfterMs = null)
     {
         var modifierVks = (modifiers ?? []).Select(MapModifierName).Distinct().ToArray();
         var (downFlag, upFlag) = ButtonFlags(button);
+        INPUT[]? pendingKey = sendKey is null ? null : KeyComboInputs(sendKey);
+        long keyDueMs = sendKeyAfterMs ?? durationMs / 2;
 
+        // The path is a chain of segments ending at each waypoint and finally at the end point.
+        var stops = new List<DragWaypoint>(waypoints ?? []) { new(endX, endY, 0) };
+        double totalLength = 0;
+        var (fromX, fromY) = (startX, startY);
+        foreach (var stop in stops)
+        {
+            totalLength += Distance(fromX, fromY, stop.X, stop.Y);
+            (fromX, fromY) = (stop.X, stop.Y);
+        }
+
+        WaitOutDoubleClickTime();
         SetCursorPos(startX, startY);
         Thread.Sleep(10); // Small delay for cursor to settle
 
@@ -158,20 +194,49 @@ public static class InputSimulator
         {
             Thread.Sleep(DragSettleMs); // Let the target process the button-down before the cursor moves
 
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            void WaitUntil(double dueMs)
+            {
+                while (true)
+                {
+                    long now = clock.ElapsedMilliseconds;
+                    if (pendingKey is not null && now >= keyDueMs)
+                    {
+                        SendBatch(pendingKey);
+                        pendingKey = null;
+                    }
+                    if (now >= dueMs)
+                        return;
+                    Thread.Sleep(1);
+                }
+            }
+
             // Real move events along the path: targets detect a drag from mouse-move messages
             // that cross the system drag threshold while the button is held.
-            int steps = Math.Max(MinDragSteps, durationMs / DragStepMs);
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            for (int i = 1; i <= steps; i++)
+            double elapsedMs = 0;
+            (fromX, fromY) = (startX, startY);
+            foreach (var stop in stops)
             {
-                long dueMs = (long)durationMs * i / steps;
-                while (clock.ElapsedMilliseconds < dueMs)
-                    Thread.Sleep(1);
+                // Each segment gets a share of the duration proportional to its length.
+                double segmentMs = totalLength > 0
+                    ? durationMs * Distance(fromX, fromY, stop.X, stop.Y) / totalLength
+                    : (double)durationMs / stops.Count;
+                int steps = Math.Max(MinDragSteps, (int)(segmentMs / DragStepMs));
+                for (int i = 1; i <= steps; i++)
+                {
+                    WaitUntil(elapsedMs + segmentMs * i / steps);
+                    SendBatch([MoveInput(
+                        fromX + (int)Math.Round((stop.X - fromX) * (double)i / steps),
+                        fromY + (int)Math.Round((stop.Y - fromY) * (double)i / steps))]);
+                }
 
-                SendBatch([MoveInput(
-                    startX + (int)Math.Round((endX - startX) * (double)i / steps),
-                    startY + (int)Math.Round((endY - startY) * (double)i / steps))]);
+                elapsedMs += segmentMs + stop.DwellMs;
+                WaitUntil(elapsedMs); // Dwell at the waypoint with the button still held
+                (fromX, fromY) = (stop.X, stop.Y);
             }
+
+            if (pendingKey is not null)
+                WaitUntil(keyDueMs); // Key scheduled after the movement ends: hold at the end until then
 
             Thread.Sleep(DragSettleMs); // Let the drop target see the final position before release
         }
@@ -181,11 +246,26 @@ public static class InputSimulator
             if (modifierVks.Length > 0)
             {
                 // Drop targets read the live key state when they handle the button-up, so the
-                // modifiers must still be down at that point (releasing Ctrl in the same batch
-                // turns an Explorer copy-drag into a move).
+                // modifiers must still be down at that point. Releasing them in the same batch
+                // turns an Explorer Ctrl copy-drag or Alt shortcut-drag into a plain move.
                 Thread.Sleep(DragSettleMs);
                 SendBatch([.. modifierVks.Reverse().Select(vk => KeyInput(vk, true))]);
             }
+        }
+    }
+
+    /// <summary>
+    /// Returns true if the string is a key combination accepted by <see cref="KeyPress"/>.
+    /// </summary>
+    public static bool IsKeyCombo(string keyCombo)
+    {
+        try
+        {
+            return KeyComboInputs(keyCombo).Length > 0;
+        }
+        catch (ArgumentException)
+        {
+            return false;
         }
     }
 
@@ -244,16 +324,7 @@ public static class InputSimulator
     /// <summary>
     /// Sends a key combination such as "ctrl+s" or "alt+f4".
     /// </summary>
-    public static void KeyPress(string keyCombo)
-    {
-        var keys = keyCombo.ToLowerInvariant().Split('+').Select(k => k.Trim()).ToArray();
-        var vkCodes = keys.Select(MapKeyName).ToArray();
-
-        // All key-downs, then key-ups in reverse order, as one SendInput batch
-        var downs = vkCodes.Select(vk => KeyInput(vk, false));
-        var ups = vkCodes.Reverse().Select(vk => KeyInput(vk, true));
-        SendBatch([.. downs, .. ups]);
-    }
+    public static void KeyPress(string keyCombo) => SendBatch(KeyComboInputs(keyCombo));
 
     /// <summary>
     /// Sends a mouse scroll event, optionally at a specific screen position.
@@ -277,6 +348,30 @@ public static class InputSimulator
         };
 
         SendInput(1, [input], Marshal.SizeOf<INPUT>());
+    }
+
+    // All key-downs, then key-ups in reverse order, to be sent as one SendInput batch
+    private static INPUT[] KeyComboInputs(string keyCombo)
+    {
+        var vkCodes = keyCombo.ToLowerInvariant().Split('+').Select(k => MapKeyName(k.Trim())).ToArray();
+        return [.. vkCodes.Select(vk => KeyInput(vk, false)), .. vkCodes.Reverse().Select(vk => KeyInput(vk, true))];
+    }
+
+    private static double Distance(int x1, int y1, int x2, int y2) =>
+        Math.Sqrt((double)(x2 - x1) * (x2 - x1) + (double)(y2 - y1) * (y2 - y1));
+
+    // A button-down shortly after an earlier click at the same spot is a double-click, which
+    // opens the item (or its properties, with Alt held) instead of starting a drag.
+    private static void WaitOutDoubleClickTime()
+    {
+        var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref info))
+            return;
+
+        long sinceLastInputMs = unchecked((uint)Environment.TickCount - info.dwTime);
+        long remainingMs = GetDoubleClickTime() + 50 - sinceLastInputMs;
+        if (remainingMs > 0)
+            Thread.Sleep((int)remainingMs);
     }
 
     private const int DragStepMs = 10;
