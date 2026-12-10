@@ -1,6 +1,6 @@
 ---
 name: windows-desktop-automation
-description: Automates Windows desktop applications using the ai-hands CLI tool. Captures screenshots, clicks, types text, presses keys, scrolls, manages windows, discovers UI elements via UI Automation, and compares images. Use when the user asks to "test a desktop app", "take a screenshot", "click a button", "type into a window", "interact with a UI", "automate a Windows application", "visual regression test", or "compare screenshots". Works with Win32, .NET, and Electron apps.
+description: Automates Windows desktop applications using the ai-hands CLI tool. Captures screenshots, clicks, drags, types text, presses keys, scrolls, manages windows, discovers UI elements via UI Automation, and compares images. Use when the user asks to "test a desktop app", "take a screenshot", "click a button", "type into a window", "interact with a UI", "automate a Windows application", "visual regression test", or "compare screenshots". Works with Win32, .NET, and Electron apps.
 compatibility: Requires Windows with .NET 8 runtime. The ai-hands CLI must be built or published first.
 metadata:
   author: ai-hands
@@ -83,6 +83,41 @@ ai-hands click 500 300 --modifiers ctrl+shift    # Ctrl+Shift+Click
 ```
 
 **Modifier clicks:** use `click --modifiers`, not `key` followed by `click` — `key ctrl` presses and releases the key before the click is sent, so the click arrives unmodified.
+
+---
+
+### drag — Mouse drag between two points
+
+```bash
+ai-hands drag <startX> <startY> <endX> <endY> [--button left|right|middle] [--modifiers ctrl,shift,alt,win] [--duration <ms>] [--window <title>]
+```
+
+| Argument | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `<startX> <startY>` | YES | — | Where the button is pressed (integers) |
+| `<endX> <endY>` | YES | — | Where the button is released (integers) |
+| `--button` | no | `left` | Mouse button: `left`, `right`, `middle` |
+| `--modifiers` | no | — | Keys held down for the whole drag: `ctrl`, `shift`, `alt`, `win`. Combine with `,` or `+` |
+| `--duration` | no | `300` | Milliseconds spent moving from start to end |
+| `--window` | no | — | Window title — makes all coordinates relative to window top-left |
+
+The cursor travels the path in small steps with the button held, so targets see a real drag (file drag-and-drop, marquee selection, column/splitter resizing, sliders).
+
+**Output:** `{"ok":true, "startX":N, "startY":N, "endX":N, "endY":N, "button":"left", "modifiers":[], "duration":300}`
+
+```bash
+ai-hands drag 193 208 193 180                    # Drag a file onto a folder (move)
+ai-hands drag 193 208 193 180 --modifiers ctrl   # Ctrl+drag (copy)
+ai-hands drag 1000 420 600 280                   # Marquee-select from empty space
+ai-hands drag 438 149 560 149                    # Resize a column by its header border
+ai-hands drag 193 208 193 180 --duration 1500    # Slow drag (e.g. spring-loaded folders)
+```
+
+**Tips:**
+- **Explorer: where you press decides what happens.** Pressing on a file's icon or name text drags the file. Pressing on the blank part of an unselected row (even a few pixels right of a short name) or on empty space starts a marquee selection instead. Pressing anywhere on an already-selected row drags the selection.
+- The drop is asynchronous — wait briefly (`sleep 1`) before checking the result.
+- Use `--duration 100` for quick drags; use `1000`+ when the target must react while hovering (spring-loaded folders, auto-scroll).
+- To see drag feedback (drag image, "Copy to…" tooltip, rubber band), run a long drag in the background and screenshot while it is in progress.
 
 ---
 

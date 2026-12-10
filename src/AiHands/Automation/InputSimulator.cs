@@ -25,6 +25,9 @@ public static class InputSimulator
     private static extern short VkKeyScan(char ch);
 
     [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
     private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -73,7 +76,13 @@ public static class InputSimulator
     private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
     private const uint MOUSEEVENTF_HWHEEL = 0x1000;
+    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
     private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
 
     private const ushort VK_SHIFT = 0x10;
     private const ushort VK_CONTROL = 0x11;
@@ -101,13 +110,7 @@ public static class InputSimulator
         SetCursorPos(x, y);
         Thread.Sleep(10); // Small delay for cursor to settle
 
-        var (downFlag, upFlag) = button switch
-        {
-            MouseButton.Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            MouseButton.Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            MouseButton.Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-        };
+        var (downFlag, upFlag) = ButtonFlags(button);
 
         // Modifier key-downs, the click, and modifier key-ups go into the input stream as one
         // SendInput batch, so nothing can interleave and the target sees the modifiers as held
@@ -137,7 +140,57 @@ public static class InputSimulator
     }
 
     /// <summary>
-    /// Returns true if the name is a modifier key accepted by <see cref="Click"/>.
+    /// Drags the mouse from one screen position to another with a button held down.
+    /// </summary>
+    /// <param name="durationMs">Time spent moving the cursor from start to end.</param>
+    /// <param name="modifiers">Modifier key names (ctrl, shift, alt, win) held down for the whole drag.</param>
+    public static void Drag(int startX, int startY, int endX, int endY, MouseButton button = MouseButton.Left,
+        int durationMs = 300, IReadOnlyList<string>? modifiers = null)
+    {
+        var modifierVks = (modifiers ?? []).Select(MapModifierName).Distinct().ToArray();
+        var (downFlag, upFlag) = ButtonFlags(button);
+
+        SetCursorPos(startX, startY);
+        Thread.Sleep(10); // Small delay for cursor to settle
+
+        SendBatch([.. modifierVks.Select(vk => KeyInput(vk, false)), MouseInput(downFlag)]);
+        try
+        {
+            Thread.Sleep(DragSettleMs); // Let the target process the button-down before the cursor moves
+
+            // Real move events along the path: targets detect a drag from mouse-move messages
+            // that cross the system drag threshold while the button is held.
+            int steps = Math.Max(MinDragSteps, durationMs / DragStepMs);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 1; i <= steps; i++)
+            {
+                long dueMs = (long)durationMs * i / steps;
+                while (clock.ElapsedMilliseconds < dueMs)
+                    Thread.Sleep(1);
+
+                SendBatch([MoveInput(
+                    startX + (int)Math.Round((endX - startX) * (double)i / steps),
+                    startY + (int)Math.Round((endY - startY) * (double)i / steps))]);
+            }
+
+            Thread.Sleep(DragSettleMs); // Let the drop target see the final position before release
+        }
+        finally
+        {
+            SendBatch([MouseInput(upFlag)]);
+            if (modifierVks.Length > 0)
+            {
+                // Drop targets read the live key state when they handle the button-up, so the
+                // modifiers must still be down at that point (releasing Ctrl in the same batch
+                // turns an Explorer copy-drag into a move).
+                Thread.Sleep(DragSettleMs);
+                SendBatch([.. modifierVks.Reverse().Select(vk => KeyInput(vk, true))]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Returns true if the name is a modifier key accepted by <see cref="Click"/> and <see cref="Drag"/>.
     /// </summary>
     public static bool IsModifierName(string name) => TryMapModifierName(name, out _);
 
@@ -196,13 +249,10 @@ public static class InputSimulator
         var keys = keyCombo.ToLowerInvariant().Split('+').Select(k => k.Trim()).ToArray();
         var vkCodes = keys.Select(MapKeyName).ToArray();
 
-        // Press all keys down
-        foreach (var vk in vkCodes)
-            SendKeyEvent(vk, false);
-
-        // Release in reverse order
-        foreach (var vk in vkCodes.Reverse())
-            SendKeyEvent(vk, true);
+        // All key-downs, then key-ups in reverse order, as one SendInput batch
+        var downs = vkCodes.Select(vk => KeyInput(vk, false));
+        var ups = vkCodes.Reverse().Select(vk => KeyInput(vk, true));
+        SendBatch([.. downs, .. ups]);
     }
 
     /// <summary>
@@ -229,6 +279,38 @@ public static class InputSimulator
         SendInput(1, [input], Marshal.SizeOf<INPUT>());
     }
 
+    private const int DragStepMs = 10;
+    private const int MinDragSteps = 10;
+    private const int DragSettleMs = 50;
+
+    private static (uint Down, uint Up) ButtonFlags(MouseButton button) => button switch
+    {
+        MouseButton.Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton.Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    };
+
+    // Absolute move in virtual-desktop coordinates, normalized to 0..65535 and rounded up so
+    // the system's conversion back to pixels lands exactly on (x, y).
+    private static INPUT MoveInput(int x, int y)
+    {
+        int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        return new INPUT
+        {
+            Type = INPUT_MOUSE,
+            U = new INPUTUNION
+            {
+                mi = new MOUSEINPUT
+                {
+                    dx = (int)(((long)(x - left) * 65536 + width - 1) / width),
+                    dy = (int)(((long)(y - top) * 65536 + height - 1) / height),
+                    dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+                }
+            }
+        };
+    }
+
     private static INPUT MouseInput(uint flags) => new()
     {
         Type = INPUT_MOUSE,
@@ -247,10 +329,17 @@ public static class InputSimulator
             {
                 wVk = vk,
                 wScan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC),
-                dwFlags = (keyUp ? KEYEVENTF_KEYUP : 0) | (vk == VK_LWIN ? KEYEVENTF_EXTENDEDKEY : 0)
+                dwFlags = (keyUp ? KEYEVENTF_KEYUP : 0) | (IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0)
             }
         }
     };
+
+    // Keys that a physical keyboard sends with the extended flag. Without it the navigation keys
+    // are taken for their numpad twins, and Windows drops a held Shift around them when NumLock is on.
+    private static bool IsExtendedKey(ushort vk) => vk is
+        (>= 0x21 and <= 0x28)   // PageUp, PageDown, End, Home, arrows
+        or 0x2C or 0x2D or 0x2E // PrintScreen, Insert, Delete
+        or VK_LWIN or 0x90;     // Left Win, NumLock
 
     private static void SendBatch(INPUT[] inputs)
     {
@@ -259,9 +348,6 @@ public static class InputSimulator
             throw new InvalidOperationException(
                 $"SendInput injected {sent} of {inputs.Length} events (Win32 error {Marshal.GetLastWin32Error()}); input may be blocked by a higher-privilege window");
     }
-
-    private static void SendKeyEvent(ushort vk, bool keyUp) =>
-        SendInput(1, [KeyInput(vk, keyUp)], Marshal.SizeOf<INPUT>());
 
     private static bool TryMapModifierName(string name, out ushort vk)
     {

@@ -18,6 +18,7 @@ try
     {
         "screenshot" => ScreenshotCommand.Run(args[1..]),
         "click" => ClickCommand.Run(args[1..]),
+        "drag" => DragCommand.Run(args[1..]),
         "type" => TypeTextCommand.Run(args[1..]),
         "key" => KeyPressCommand.Run(args[1..]),
         "scroll" => ScrollCommand.Run(args[1..]),
@@ -43,6 +44,7 @@ static int ShowHelp()
     Commands:
       screenshot   Capture screen, window, or region to PNG
       click        Mouse click at coordinates
+      drag         Mouse drag between two coordinates
       type         Type text string
       key          Press key combination
       scroll       Mouse wheel scroll

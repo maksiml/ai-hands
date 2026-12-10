@@ -67,6 +67,7 @@ ai-hands <command> [options]
 Commands:
   screenshot   Capture screen, window, or region to PNG
   click        Mouse click at coordinates
+  drag         Mouse drag between two coordinates
   type         Type text string
   key          Press key combination
   scroll       Mouse wheel scroll
@@ -98,6 +99,9 @@ ai-hands screenshot --output screenshot.png --window "Notepad"
 
 # Click at window-relative coordinates
 ai-hands click 100 50 --window "Notepad"
+
+# Drag from one point to another (Ctrl held = copy-drag in Explorer)
+ai-hands drag 200 170 500 170 --modifiers ctrl
 
 # Press key combinations
 ai-hands key ctrl+s
